@@ -221,12 +221,13 @@ impl CpuIndex {
         batch_profile: TuningProfile,
         prefer_query_parallel: bool,
     ) -> Vec<Vec<Neighbor>> {
-        match TuningProfile::cpu_batch_strategy(
+        let batch_strategy = TuningProfile::cpu_batch_strategy(
             self.rows,
             self.dims,
             query_rows,
             prefer_query_parallel,
-        ) {
+        );
+        match batch_strategy {
             CpuBatchStrategy::Gemm => self.search_batch_gemm(queries, query_rows, k),
             CpuBatchStrategy::GemmChunked => self.search_batch_gemm_chunked(queries, query_rows, k),
             CpuBatchStrategy::MatrixChunked => {
@@ -320,11 +321,15 @@ impl CpuIndex {
                 .as_slice()
                 .expect("GEMM chunk output should be row-major");
 
-            // Extract top-k per query from this chunk and merge into accumulators.
+            // Stream chunk scores into global accumulators with hoisted threshold.
             for (query_idx, chunk_scores) in scores_slice.chunks_exact(rows_in_chunk).enumerate() {
-                let chunk_topk = topk_from_scores(chunk_scores, k, row_offset);
-                for neighbor in chunk_topk {
-                    accumulators[query_idx].push(neighbor.index, neighbor.similarity);
+                let acc = &mut accumulators[query_idx];
+                let mut threshold = acc.min_threshold;
+                for (local_row, &score) in chunk_scores.iter().enumerate() {
+                    if score > threshold {
+                        acc.push_slow(row_offset + local_row, score);
+                        threshold = acc.min_threshold;
+                    }
                 }
             }
         }
@@ -361,12 +366,16 @@ impl CpuIndex {
                 },
                 |mut accumulators, (chunk_idx, chunk)| {
                     let row_offset = chunk_idx * rows_per_chunk;
-                    for (local_row, row) in chunk.chunks_exact(self.dims).enumerate() {
-                        let global_row = row_offset + local_row;
-                        for (query_idx, acc) in accumulators.iter_mut().enumerate() {
-                            let qstart = query_idx * self.dims;
-                            let query = &queries[qstart..qstart + self.dims];
-                            acc.push(global_row, dot_product(row, query));
+                    for (query_idx, acc) in accumulators.iter_mut().enumerate() {
+                        let qstart = query_idx * self.dims;
+                        let query = &queries[qstart..qstart + self.dims];
+                        let mut threshold = acc.min_threshold;
+                        for (local_row, row) in chunk.chunks_exact(self.dims).enumerate() {
+                            let score = dot_product(row, query);
+                            if score > threshold {
+                                acc.push_slow(row_offset + local_row, score);
+                                threshold = acc.min_threshold;
+                            }
                         }
                     }
                     accumulators
@@ -409,28 +418,28 @@ impl CpuIndex {
         hasher.finish()
     }
 
-    /// Prefilter with the IVF index, then rerank candidates using per-cluster
-    /// BLAS sgemv on the already-contiguous cluster data (zero-copy).
+    /// Prefilter with the IVF index, then rerank candidates.
+    ///
+    /// Uses ndarray sgemv (dispatching to BLAS/AMX) for clusters with enough rows,
+    /// falling back to simsimd dot products for small clusters.
     fn search_approx(&self, query: &[f32], k: usize, approx_index: &ApproxIndex) -> Vec<Neighbor> {
         use ndarray::{ArrayView1, ArrayView2};
 
         let clusters = approx_index.candidate_clusters(query, k);
         let query_view =
-            ArrayView1::from_shape(self.dims, query).expect("query shape should be valid");
-
+            ArrayView1::from_shape(self.dims, query).expect("query shape valid");
         let mut accumulator = TopKAccumulator::new(k);
+
         for (row_data, indices) in clusters {
             let n_rows = indices.len();
             if n_rows == 0 {
                 continue;
             }
             if n_rows >= 4 && self.dims >= 8 {
-                let matrix_view = ArrayView2::from_shape((n_rows, self.dims), row_data)
-                    .expect("cluster matrix shape should be valid");
+                let matrix_view =
+                    ArrayView2::from_shape((n_rows, self.dims), row_data).expect("cluster shape valid");
                 let scores = matrix_view.dot(&query_view);
-                let scores_slice = scores
-                    .as_slice()
-                    .expect("sgemv output should be contiguous");
+                let scores_slice = scores.as_slice().expect("contiguous");
                 for (local_row, &score) in scores_slice.iter().enumerate() {
                     accumulator.push(indices[local_row], score);
                 }
@@ -443,11 +452,7 @@ impl CpuIndex {
         accumulator.into_sorted_vec()
     }
 
-    /// Batch IVF prefilter + BLAS-optimized exact rerank.
-    ///
-    /// Candidate generation is amortized via GEMM centroid scoring. Each query
-    /// reranks its candidates using per-cluster BLAS sgemv calls over the
-    /// already-contiguous cluster data (no copy needed).
+    /// Batch IVF prefilter + rerank with AMX for large clusters.
     fn search_batch_approx(
         &self,
         queries: &[f32],
@@ -459,37 +464,38 @@ impl CpuIndex {
 
         let query_values = &queries[..query_rows * self.dims];
         let cluster_sets = approx_index.candidate_clusters_batch(query_values, query_rows, k);
+        let dims = self.dims;
 
         cluster_sets
             .into_par_iter()
             .enumerate()
             .map(|(query_idx, clusters)| {
-                let query = &query_values[query_idx * self.dims..(query_idx + 1) * self.dims];
+                let query = &query_values[query_idx * dims..(query_idx + 1) * dims];
                 let query_view =
-                    ArrayView1::from_shape(self.dims, query).expect("query shape should be valid");
+                    ArrayView1::from_shape(dims, query).expect("query shape valid");
                 let mut accumulator = TopKAccumulator::new(k);
+
                 for (row_data, indices) in clusters {
                     let n_rows = indices.len();
                     if n_rows == 0 {
                         continue;
                     }
-                    // Per-cluster sgemv on already-contiguous data (zero-copy).
-                    if n_rows >= 4 && self.dims >= 8 {
-                        let matrix_view = ArrayView2::from_shape((n_rows, self.dims), row_data)
-                            .expect("cluster matrix shape should be valid");
+                    if n_rows >= 4 && dims >= 8 {
+                        let matrix_view =
+                            ArrayView2::from_shape((n_rows, dims), row_data)
+                                .expect("cluster shape valid");
                         let scores = matrix_view.dot(&query_view);
-                        let scores_slice = scores
-                            .as_slice()
-                            .expect("sgemv output should be contiguous");
+                        let scores_slice = scores.as_slice().expect("contiguous");
                         for (local_row, &score) in scores_slice.iter().enumerate() {
                             accumulator.push(indices[local_row], score);
                         }
                     } else {
-                        for (local_row, row) in row_data.chunks_exact(self.dims).enumerate() {
+                        for (local_row, row) in row_data.chunks_exact(dims).enumerate() {
                             accumulator.push(indices[local_row], dot_product(row, query));
                         }
                     }
                 }
+
                 accumulator.into_sorted_vec()
             })
             .collect()
@@ -503,14 +509,15 @@ impl CpuIndex {
         profile: TuningProfile,
     ) -> Vec<Neighbor> {
         let chunked_rows = chunk_rows(self.rows, self.dims);
-        match profile.cpu_search_strategy(
+        let search_strategy = profile.cpu_search_strategy(
             self.rows,
             self.dims,
             parallel_cutoff(self.dims),
             chunked_rows,
             SCORES_VEC_MAX_ROWS,
             cfg!(feature = "blas-accelerate"),
-        ) {
+        );
+        match search_strategy {
             CpuSearchStrategy::Serial => self.search_serial(query, k),
             CpuSearchStrategy::Gemv => self.search_gemv(query, k),
             CpuSearchStrategy::ParallelScores => self.search_parallel_scores(query, k),
@@ -653,37 +660,38 @@ fn dot_product(lhs: &[f32], rhs: &[f32]) -> f32 {
 }
 
 /// Scalar dot product with 8-wide manual unrolling to reduce loop overhead on short vectors.
+///
+/// Uses 8 independent accumulators to enable instruction-level parallelism (ILP).
+/// The length assertion lets LLVM elide bounds checks on rhs indexing.
 #[inline]
 fn dot_unrolled_8(lhs: &[f32], rhs: &[f32]) -> f32 {
-    let mut sum0 = 0.0f32;
-    let mut sum1 = 0.0f32;
-    let mut sum2 = 0.0f32;
-    let mut sum3 = 0.0f32;
-    let mut sum4 = 0.0f32;
-    let mut sum5 = 0.0f32;
-    let mut sum6 = 0.0f32;
-    let mut sum7 = 0.0f32;
+    let len = lhs.len().min(rhs.len());
+    let lhs = &lhs[..len];
+    let rhs = &rhs[..len];
 
-    let mut idx = 0usize;
-    while idx + 8 <= lhs.len() {
-        sum0 += lhs[idx] * rhs[idx];
-        sum1 += lhs[idx + 1] * rhs[idx + 1];
-        sum2 += lhs[idx + 2] * rhs[idx + 2];
-        sum3 += lhs[idx + 3] * rhs[idx + 3];
-        sum4 += lhs[idx + 4] * rhs[idx + 4];
-        sum5 += lhs[idx + 5] * rhs[idx + 5];
-        sum6 += lhs[idx + 6] * rhs[idx + 6];
-        sum7 += lhs[idx + 7] * rhs[idx + 7];
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut s4, mut s5, mut s6, mut s7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+    let mut idx = 0;
+    while idx + 8 <= len {
+        s0 += lhs[idx] * rhs[idx];
+        s1 += lhs[idx + 1] * rhs[idx + 1];
+        s2 += lhs[idx + 2] * rhs[idx + 2];
+        s3 += lhs[idx + 3] * rhs[idx + 3];
+        s4 += lhs[idx + 4] * rhs[idx + 4];
+        s5 += lhs[idx + 5] * rhs[idx + 5];
+        s6 += lhs[idx + 6] * rhs[idx + 6];
+        s7 += lhs[idx + 7] * rhs[idx + 7];
         idx += 8;
     }
 
-    let mut sum = sum0 + sum1 + sum2 + sum3 + sum4 + sum5 + sum6 + sum7;
-    while idx < lhs.len() {
-        sum += lhs[idx] * rhs[idx];
+    // Tail: handle remaining elements
+    while idx < len {
+        s0 += lhs[idx] * rhs[idx];
         idx += 1;
     }
 
-    sum
+    (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7)
 }
 
 /// Minimum row count before parallelism becomes worthwhile, based on dimension count.
@@ -781,6 +789,65 @@ mod tests {
         let a: [f32; 2] = [3.0, 4.0];
         let b: [f32; 2] = [1.0, 2.0];
         assert_abs_diff_eq!(dot_unrolled_8(&a, &b), 11.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn dot_unrolled_8_empty_vectors() {
+        let a: [f32; 0] = [];
+        let b: [f32; 0] = [];
+        assert_abs_diff_eq!(dot_unrolled_8(&a, &b), 0.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn dot_unrolled_8_single_element() {
+        let a: [f32; 1] = [3.0];
+        let b: [f32; 1] = [7.0];
+        assert_abs_diff_eq!(dot_unrolled_8(&a, &b), 21.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn dot_unrolled_8_seven_elements() {
+        // 7 elements = zero unrolled iterations, 7 tail iterations
+        let a: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let b: [f32; 7] = [7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+        let expected: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        assert_abs_diff_eq!(dot_unrolled_8(&a, &b), expected, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn dot_unrolled_8_exactly_eight() {
+        // 8 elements = exactly one unrolled iteration, zero tail
+        let a: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let b: [f32; 8] = [8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+        let expected: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        assert_abs_diff_eq!(dot_unrolled_8(&a, &b), expected, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn dot_unrolled_8_nine_elements() {
+        // 9 elements = one unrolled iteration + 1 tail iteration
+        let a: [f32; 9] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let b: [f32; 9] = [9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+        let expected: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        assert_abs_diff_eq!(dot_unrolled_8(&a, &b), expected, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn dot_unrolled_8_sixteen_elements() {
+        // 16 elements = two unrolled iterations, zero tail
+        let a: Vec<f32> = (1..=16).map(|i| i as f32).collect();
+        let b: Vec<f32> = (1..=16).rev().map(|i| i as f32).collect();
+        let expected: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        assert_abs_diff_eq!(dot_unrolled_8(&a, &b), expected, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn dot_unrolled_8_mismatched_lengths() {
+        // lhs shorter than rhs -- should use min(len) = 3
+        let a: [f32; 3] = [1.0, 2.0, 3.0];
+        let b: [f32; 5] = [4.0, 5.0, 6.0, 7.0, 8.0];
+        let expected: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum(); // 4+10+18 = 32
+        assert_abs_diff_eq!(dot_unrolled_8(&a, &b), expected, epsilon = 1e-6);
     }
 
     #[test]
